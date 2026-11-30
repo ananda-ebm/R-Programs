@@ -1,0 +1,489 @@
+---
+title: "Bayesian Random-effects Meta Analysis - A logit model for a meta-analysis of Binomial data"
+author: "Ananda Biswas"
+date: "`r Sys.Date()`"
+bibliography: references.bib
+format: 
+  html:
+    embed-resources: true
+    toc: true
+    toc-depth: 3
+    toc-location: right
+    code-fold: show
+    code-tools: true
+    code-summary: "Show/Hide Code"
+    theme:
+      light: flatly
+      dark: darkly
+    highlight-style:
+      light: github
+      dark: monokai
+    respect-user-color-scheme: true
+    css: custom.css
+knitr:
+  opts_chunk:
+    fig.path: "figures/"
+---
+
+# Required Libraries
+
+```{r}
+#| message: false
+#| warning: false
+library(openxlsx)
+
+library(tidyverse)
+library(gt)
+
+library(cmdstanr)
+```
+
+# Data
+
+## Background
+
+Carlin[@carlin-meta-analysis] considers a meta-analysis of $22$ trials of beta-blockers to prevent mortality after myocardial infraction. The data available are the number of deaths in the treated and control arms, out of the total number of patients in each arm, for all $22$ trials.
+
+## Loading Data
+
+```{r}
+data.path <- 'https://github.com/ananda-ebm/datasets/raw/refs/heads/master/Beta_Blockers.xlsx'
+```
+
+```{r}
+df1 <- read.xlsx(data.path, sheet = 1)
+```
+
+## Initial Sanity Checks
+
+```{r}
+dim(df1)
+```
+
+```{r}
+N <- nrow(df1); N
+```
+
+```{r}
+names(df1)
+```
+
+```{r}
+str(df1)
+```
+
+## Data Display
+
+```{r, results='asis'}
+#| echo: false
+#| tbl-cap: "beta-blockers data"
+
+df1 |>
+  gt() |>
+  tab_options(
+    data_row.padding = px(8),
+    column_labels.padding = px(10)
+  )
+```
+
+# Model Specification
+
+Defining $r_{ik}$ as the number of events (deaths), out of the total number of patients in each arm, $n_{ik}$, for arm $k$ of trial $i$, we assume that the data generation process follows a Binomial likelihood
+
+$$
+r_{ik} \sim \text{Binomial}(n_{ik}, p_{ik})
+$${#eq-likelihood}
+
+where $p_{ik}$ represents the probability of an event in arm $k$ of trial $i$; $i = 1(1)22, k = 1, 2$.
+
+Since the parameters of interest, $p_{ik}$, are probabilities and therefore can only take values between $0$ and $1$, a transformation (link function) is used that maps these probabilities into a continuous measure between plus and minus infinity. For a Binomial likelihood the most commonly used link function is the logit link function. We model the probabilities of success $p_{ik}$ on the logit scale as
+
+$$
+\text{logit}(p_{ik}) = \mu_i + \delta_{i, 12} \times I_{\{k \neq 1\}}
+$${#eq-logit-link}
+
+where
+
+$$
+I_{\{u\}} = 
+\begin{cases} 
+1 \; \text{if } u \text{ is true} \\[0.5em]
+0 \; \text{otherwise}
+\end{cases}.
+$$
+In this setup, $\mu_i$ are trial-specific baselines, representing the log-odds of the outcome in the `control' treatment (i.e. the treatment indexed $1$), $\delta_{i, 12}$ are the trial-specific log-odds ratios of success on the treatment group $(2)$ compared to control $(1)$. We can write equation [-@eq-logit-link] as
+
+$$
+\begin{aligned}
+\text{logit}(p_{i1}) &= \mu_i \\[1em]
+\text{logit}(p_{i2}) &= \mu_i + \delta_{i, 12}
+\end{aligned}
+$$
+
+where, for a random effects model the trial-specific log-odds ratios come from a common distribution
+
+$$
+\delta_{i, 12} \sim \mathcal{N}(d_{12}, \sigma^2).
+$$
+
+No model is assumed for the trial-specific baselines $\mu_i$.
+
+# Model Fitting
+
+## Preparing data for STAN
+
+```{r}
+Bayesian.REMA.data <- list(
+  N = N,
+  r1 = df1$Control.Events,
+  n1 = df1$Control.Patients,
+  r2 = df1$Treatment.Events,
+  n2 = df1$Treatment.Patients
+)
+```
+
+## STAN Model
+
+Here is a suitable STAN model.
+
+```{r}
+Bayesian.REMA.model.file <- "Bayesian_REMA.stan"
+```
+
+```{r}
+#| echo: false
+#| results: asis
+cat("```stan\n", paste(readLines(Bayesian.REMA.model.file), collapse = "\n"), "\n```", sep = "")
+```
+
+## Model Compilation
+
+```{r}
+#| message: false
+#| warning: false
+Bayesian.REMA.model <- cmdstan_model(stan_file = Bayesian.REMA.model.file)
+```
+
+## Running HMC
+
+```{r}
+n.chains <- 3
+n.samples.per.chain <- 20000
+
+n.posterior.samples <- n.chains * n.samples.per.chain
+```
+
+```{r}
+initial_values <- list(
+  list(mu = rep(0, N), d = 0, sigma = 1, eta = rep(1, N)),
+  list(mu = rep(-3, N), d = -1, sigma = 4, eta = rep(1, N)),
+  list(mu = c(-3, 5, -1, -3, 7, -3, -4, -3, -3, 0, -3, -3, 0, 3, 5, -3, -3, -1, -3, -7, -3, -3), d = 2, sigma = 2, eta = rep(1, N))
+)
+```
+
+```{r}
+fit <- Bayesian.REMA.model$sample(
+  data = Bayesian.REMA.data,
+  chains = n.chains,
+  parallel_chains = n.chains,
+  iter_warmup = 10000,
+  iter_sampling = n.samples.per.chain,
+  adapt_delta = 0.99,
+  max_treedepth = 15,
+  init = initial_values,
+  refresh = 0
+)
+```
+
+## HMC Diagnostics
+
+```{r}
+fit$cmdstan_diagnose()
+```
+
+# Posterior Draws
+
+```{r}
+posterior.draws <- fit$draws(variables = c("mu", "d", "sigma",
+                                           "p_placebo", "p_treatment",
+                                           "total_resdev"), 
+                             format = "matrix")
+```
+
+```{r}
+dim(posterior.draws)
+```
+
+```{r}
+head(data.frame(posterior.draws)) |> gt()
+```
+
+# Posterior Summaries of Parameters of Interest
+
+Now we use the posterior draws to obtain posterior estimates of the parameters.
+
+## Treatment Effect
+
+```{r}
+mean(posterior.draws[, "d"]) |> round(3)
+```
+
+```{r}
+sd(posterior.draws[, "d"]) |> round(3)
+```
+
+```{r}
+median(posterior.draws[, "d"]) |> round(3)
+```
+
+```{r}
+quantile(posterior.draws[, "d"], probs = c(0.025, 0.975)) |> round(3)
+```
+
+## Absolute Effect of the placebo
+
+We calculate absolute effect with respect to a separate baseline distribution of mortality with mean $-2.2$ and precision $3.3$ on the logit scale. Necessary amendments are done in the `generated quantities` block of the STAN program.
+
+```{r}
+mean(posterior.draws[, "p_placebo"]) |> round(3)
+```
+
+```{r}
+sd(posterior.draws[, "p_placebo"]) |> round(3)
+```
+
+```{r}
+median(posterior.draws[, "p_placebo"]) |> round(3)
+```
+
+```{r}
+quantile(posterior.draws[, "p_placebo"], probs = c(0.025, 0.975)) |> round(3)
+```
+
+## Absolute Effect of the treatment (beta-blocker)
+
+We calculate absolute effect with respect to a separate baseline distribution of mortality with mean $-2.2$ and precision $3.3$ on the logit scale. Necessary amendments are done in the `generated quantities` block of the STAN program.
+
+```{r}
+mean(posterior.draws[, "p_treatment"]) |> round(3)
+```
+
+```{r}
+sd(posterior.draws[, "p_treatment"]) |> round(3)
+```
+
+```{r}
+median(posterior.draws[, "p_treatment"]) |> round(3)
+```
+
+```{r}
+quantile(posterior.draws[, "p_treatment"], probs = c(0.025, 0.975)) |> round(3)
+```
+
+## Heterogeneity Parameter
+
+```{r}
+mean(posterior.draws[, "sigma"]) |> round(3)
+```
+
+```{r}
+sd(posterior.draws[, "sigma"]) |> round(3)
+```
+
+```{r}
+median(posterior.draws[, "sigma"]) |> round(3)
+```
+
+```{r}
+quantile(posterior.draws[, "sigma"], probs = c(0.025, 0.975)) |> round(3)
+```
+
+# Assessing Model Fit
+
+## Residual Deviance
+
+To check formally whether the model's fit is *satisfactory*, we shall consider an absolute measure of fit: the overall residual deviance: $\overline{D}_{res}$.
+
+Remember that, a **saturated model** is one with as many free parameters as there are data points, so it can reproduce the data exactly. It is the best fit any model could possibly achieve on those data, and it serves as the benchmark for measuring other models' lack of fit.
+
+**Deviance (raw)** is defined as
+
+$$
+D = -2 \times \text{log-likelihood}(\text{parameters } | \text{ data}).
+$$
+
+BUGS, WinBUGS, JAGS report this version of **deviance**.
+
+**Residual Deviance** is defined as twice the difference in log-likelihoods between this saturated model and the current model. The word ``residual" emphasizes what remains unexplained.
+
+$$
+D_{\text{res}} = 2 \times [\ell(\text{saturated}) - \ell(\text{fitted})].
+$$
+
+For Binomial model [-@eq-likelihood], the likelihood is
+
+$$
+L(p_{ik}) = \binom{n_{ik}}{r_{ik}} p_{ik}^{r_{ik}} (1 - p_{ik})^{n_{ik} - r_{ik}}.
+$$
+
+The log-likelihood is
+
+$$
+\ell(p_{ik}) = \log \binom{n_{ik}}{r_{ik}} + r_{ik} \log(p_{ik}) + (n_{ik} - r_{ik}) \log(1 - p_{ik}).
+$$
+
+In a saturated model, 
+
+$$
+\widehat{p}_{ik}^{\,\mathrm{sat}} = \dfrac{r_{ik}}{n_{ik}}.
+$$
+
+Hence, 
+
+$$
+\ell(\mathrm{saturated}) = \sum_{i} \sum_{k} \Biggl[
+\log \binom{n_{ik}}{r_{ik}}
++ r_{ik} \log \left(\dfrac{r_{ik}}{n_{ik}}\right)
++ (n_{ik} - r_{ik}) \log \left(\dfrac{n_{ik} - r_{ik}}{n_{ik}}\right) \Biggr].
+$$
+
+The fitted model estimates the probability of success as $\widehat{p}_{ik}$. Its fitted expected number of events in each trial arm is
+
+$$
+\widehat{r}_{ik} = n_{ik}\widehat{p}_{ik}.
+$$
+
+Consequently,
+
+$$
+\widehat{p}_{ik} = \dfrac{\widehat{r}_{ik}}{n_{ik}}.
+$$
+
+Hence,
+
+$$
+\ell(\mathrm{fitted}) = \sum_{i} \sum_{k} \Biggl[
+\log \binom{n_{ik}}{r_{ik}}
++ r_{ik} \log \left(\dfrac{\widehat{r}_{ik}}{n_{ik}}\right)
++ (n_{ik} - r_{ik}) \log \left(\dfrac{n_{ik} - \widehat{r}_{ik}}{n_{ik}}\right) \Biggr].
+$$
+Then,
+
+$$
+\begin{aligned}
+D_{\text{res}} &= 2 \times [\ell(\text{saturated}) - \ell(\text{fitted})] \\[1em]
+&= 2 \sum_{i} \sum_{k} \Biggl[
+r_{ik} \log \left(\dfrac{r_{ik}/n_{ik}}{\widehat{r}_{ik}/n_{ik}}\right)
++ (n_{ik} - r_{ik}) \log \left(\dfrac{(n_{ik} - r_{ik})/n_{ik}}{(n_{ik} - \widehat{r}_{ik})/n_{ik}}\right) \Biggr] \\[1em]
+&= 2 \sum_{i} \sum_{k} \Biggl[
+r_{ik} \log \left(\dfrac{r_{ik}}{\widehat{r}_{ik}}\right)
++ (n_{ik} - r_{ik}) \log \left(\dfrac{n_{ik} - r_{ik}}{n_{ik} - \widehat{r}_{ik}}\right) \Biggr] \\[1em]
+&= \sum_{i} \sum_{k} \text{dev}_{ik}.
+\end{aligned}
+$${#eq-residual-deviance}
+
+For a Binomial likelihood each trial arm contributes $1$ independent data point and the residual deviance is calculated as [-@eq-residual-deviance]. $\text{dev}_{ik}$ is the residual deviance for each data point calculated at each iteration. Posterior draws of $\text{dev}_{ik}$ is then summarized by the posterior mean: $\overline{D}_{res}$.
+
+```{r}
+mean(posterior.draws[, "total_resdev"]) |> round(3)
+```
+
+## Leverage
+
+Leverage statistics are familiar from frequentist regression analysis where they are used to assess the influence that each data point has on the model parameters. The leverage for each data point, $\text{leverage}_{ik}$, is calculated as the posterior mean of the residual deviance minus the deviance at the posterior mean of the fitted values. For a Binomial likelihood, letting $\tilde{r}_{ik}$ be the posterior mean of $\hat{r}_{ik}$, and $\overline{\text{dev}}_{ik}$ the posterior mean of $\text{dev}_{ik}$,
+
+$$
+p_D = \sum_i \sum_k \mathit{leverage}_{ik} = \sum_i \sum_k \left[\overline{\mathit{dev}}_{ik} - \widetilde{\mathit{dev}}_{ik}\right]
+$$
+
+where $\widetilde{\mathit{dev}}_{ik}$ is the posterior mean of the deviance calculated by replacing $\hat{r}_{ik}$ with $\tilde{r}_{ik}$ in [-@eq-residual-deviance].
+
+We have posterior draws of $p_{i1}$ and $p_{i2}$.
+
+```{r}
+posterior.draws.p1 <- fit$draws(variables = "p1", format = "matrix")
+posterior.draws.p2 <- fit$draws(variables = "p2", format = "matrix")
+```
+
+```{r}
+dim(posterior.draws.p1)
+```
+
+```{r}
+dim(posterior.draws.p2)
+```
+
+```{r}
+head(data.frame(posterior.draws.p1)) |> gt()
+```
+
+```{r}
+head(data.frame(posterior.draws.p2)) |> gt()
+```
+
+First let us focus on calculating $\overline{\text{dev}}_{ik}$. For each $(i, k)$; $i = 1(1)N$, $j = 1, 2$ we have $`r format(n.posterior.samples, scientific = FALSE, trim = TRUE)`$ posterior draws of $p_{ik}$. Utilizing these $`r format(n.posterior.samples, scientific = FALSE, trim = TRUE)`$ posterior draws of $p_{ik}$, we obtain $`r format(n.posterior.samples, scientific = FALSE, trim = TRUE)`$ posterior draws of $\hat{r}_{ik} = n_{ik} p_{ik}$ and consequently $\text{dev}_{ik}$ using [-@eq-residual-deviance]. The posterior mean of $`r format(n.posterior.samples, scientific = FALSE, trim = TRUE)`$ $\text{dev}_{ik}$ is $\overline{\text{dev}}_{ik}$; $i = 1(1)N$, $j = 1, 2$.
+
+```{r}
+dev.bar <- matrix(NA, nrow = N, ncol = 2)
+dev.tilde <- matrix(NA, nrow = N, ncol = 2)
+```
+
+```{r}
+lmultiply <- function(x, y) {
+  out <- x * log(y)
+  out[x == 0] <- 0
+  return(out)
+}
+```
+
+```{r}
+for (i in 1:N) {
+  for (j in 1:2) {
+    
+    if(j == 1){
+      n <- Bayesian.REMA.data$n1[i]
+      
+      r <- Bayesian.REMA.data$r1[i]
+      
+      rhat <- posterior.draws.p1[, i] * n
+    }else{
+      n <- Bayesian.REMA.data$n2[i]
+      
+      r <- Bayesian.REMA.data$r2[i]
+      
+      rhat <- posterior.draws.p2[, i] * n
+    }
+    
+    temp1 <- 2 * (lmultiply(r, r / rhat) + lmultiply((n - r), (n - r) / (n - rhat)))
+    
+    r.tilde <- mean(rhat)
+    
+    temp2 <- 2 * (lmultiply(r, r / r.tilde) + lmultiply((n - r), (n - r) / (n - r.tilde)))
+    
+    dev.bar[i, j] <- mean(temp1)
+    
+    dev.tilde[i, j] <- temp2
+  }
+}
+```
+
+```{r}
+leverage <- dev.bar - dev.tilde
+```
+
+```{r}
+dim(leverage)
+```
+
+```{r}
+p_D <- sum(leverage) |> round(3); p_D
+```
+
+## Deviance Information Criterion
+
+The Deviance Information Criterion (DIC) is the sum of the posterior mean of the residual deviance, $\overline{D}_{\text{res}}$, and the leverage, $p_D$, (also termed the effective number of parameters). The DIC provides a measure of model fit that penalizes model complexity - lower values of the DIC suggest a more economical/careful model.
+
+```{r}
+DIC <- mean(posterior.draws[, "total_resdev"]) + p_D
+DIC |> round(3)
+```
